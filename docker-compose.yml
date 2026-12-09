@@ -1,5 +1,10 @@
-# 앱과 MySQL을 함께 실행
-# 값은 같은 폴더의 .env에서 읽음 (DB_PASSWORD, TMDB_API_KEY)
+# 앱 + MySQL + Vault 실행
+# 앱은 API 키와 DB 계정을 직접 받지 않고, Vault에 AppRole로 인증한 뒤 꺼내 쓴다.
+#
+# 처음 실행 순서
+#   1) docker compose up -d db vault
+#   2) sh scripts/vault-setup.sh      # Vault 초기화·unseal, 비밀값 등록, AppRole 발급
+#   3) docker compose up -d app
 services:
   db:
     image: mysql:8.0
@@ -9,11 +14,33 @@ services:
       MYSQL_ROOT_PASSWORD: ${DB_PASSWORD}
     volumes:
       - movie-db-data:/var/lib/mysql
+    networks:
+      - movie-net
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${DB_PASSWORD}"]
       interval: 5s
       timeout: 5s
       retries: 20
+
+  vault:
+    image: hashicorp/vault:2.2.2
+    container_name: movie-vault
+    command: ["vault", "server", "-config=/vault/config/vault.hcl"]
+    environment:
+      # 컨테이너 안에서 vault CLI가 접속할 주소
+      VAULT_ADDR: http://127.0.0.1:8200
+    volumes:
+      - ./vault/config:/vault/config:ro
+      - vault-data:/vault/file
+    networks:
+      - movie-net
+    # 호스트에 포트를 열지 않는다: 같은 네트워크의 컨테이너만 접근 가능
+    healthcheck:
+      # 초기화와 unseal이 끝난 상태에서만 성공
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
 
   app:
     # EC2: CI가 올린 이미지를 pull해서 실행 / 로컬: --build로 직접 빌드
@@ -23,19 +50,31 @@ services:
     ports:
       - "8080:8080"
     environment:
-      # 컨테이너 안에서는 localhost가 아니라 서비스 이름(db)으로 MySQL에 접속
+      # DB 주소만 넘기고, DB 계정·비밀번호와 API 키는 Vault에서 받는다
       DB_URL: jdbc:mysql://db:3306/movie_db
-      DB_USERNAME: root
-      DB_PASSWORD: ${DB_PASSWORD}
-      TMDB_API_KEY: ${TMDB_API_KEY}
-      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      VAULT_ENABLED: "true"
+      VAULT_ADDR: http://vault:8200
+      # vault-setup.sh가 .env에 기록한 AppRole 자격증명 (movie-net 대역에서만 쓸 수 있음)
+      VAULT_ROLE_ID: ${VAULT_ROLE_ID}
+      VAULT_SECRET_ID: ${VAULT_SECRET_ID}
       AI_PROVIDER: ${AI_PROVIDER:-luxia}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       AI_DAILY_LIMIT: ${AI_DAILY_LIMIT:-20}
-      LUXIA_API_KEY: ${LUXIA_API_KEY:-}
+    networks:
+      - movie-net
     depends_on:
       db:
         condition: service_healthy
+      vault:
+        condition: service_healthy
+
+networks:
+  # 대역을 고정해 두고, AppRole 자격증명을 이 대역 안에서만 쓸 수 있게 묶는다
+  movie-net:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   movie-db-data:
+  vault-data:

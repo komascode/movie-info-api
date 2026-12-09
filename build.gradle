@@ -19,12 +19,15 @@ repositories {
 
 ext {
 	set('springAiVersion', '2.0.2')
+	// Spring Boot 4.1을 지원하는 Spring Cloud 릴리스
+	set('springCloudVersion', '2025.1.5')
 }
 
 dependencyManagement {
 	imports {
 		// Spring AI 관련 라이브러리들의 버전을 한 번에 맞춰 주는 목록(BOM)
 		mavenBom "org.springframework.ai:spring-ai-bom:${springAiVersion}"
+		mavenBom "org.springframework.cloud:spring-cloud-dependencies:${springCloudVersion}"
 	}
 }
 
@@ -33,6 +36,9 @@ dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
 	implementation 'org.springframework.boot:spring-boot-starter-webmvc'
 	implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:3.1.1'
+	// Vault에서 API 키(KV)와 DB 동적 자격증명(database)을 받아 설정값으로 주입
+	implementation 'org.springframework.cloud:spring-cloud-starter-vault-config'
+	implementation 'org.springframework.cloud:spring-cloud-vault-config-databases'
 	compileOnly 'org.projectlombok:lombok'
 	runtimeOnly 'com.mysql:mysql-connector-j'
 	annotationProcessor 'org.projectlombok:lombok'
