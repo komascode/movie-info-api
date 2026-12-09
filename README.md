@@ -13,6 +13,7 @@ TMDB에서 인기 영화 정보를 가져와 저장·조회하고, 자연어 요
 | Database | MySQL 8 |
 | AI | 솔트룩스 LUXIA Cloud, Spring AI + Google Gemini |
 | 외부 API | TMDB API |
+| Secret 관리 | HashiCorp Vault (KV, Database 동적 자격증명, AppRole) |
 | 배포 | AWS EC2, Docker Compose |
 | CI/CD | GitHub Actions, GitHub Container Registry |
 
@@ -58,6 +59,42 @@ POST /recommend  { "message": "평점 높은 액션 영화 하나만" }
 | gemini-3.5-flash-lite | 후보 전달 | 1.5초 |
 | luxia3 (LUXIA Cloud) | 후보 전달 | 2.0초 |
 
+## Secret 관리 (HashiCorp Vault)
+
+앱이 API 키와 DB 비밀번호를 직접 들고 있지 않고, 실행할 때 Vault에서 받아 씁니다.
+
+```
+app ──(AppRole 로그인: role_id + secret_id)──▶ Vault
+ │                                              ├─ KV       secret/movie : TMDB·Gemini·LUXIA API 키
+ │                                              └─ Database movie-app    : 요청마다 새 MySQL 계정 생성
+ └──(Vault가 만든 일회성 계정으로 접속)──────────▶ MySQL
+```
+
+| 항목 | 전 | 후 |
+|---|---|---|
+| API 키 | `.env` 평문 → 컨테이너 환경변수 | Vault KV에 암호화 저장, 앱이 시작할 때 조회 |
+| DB 계정 | `root` 고정 비밀번호 공유 | 앱이 뜰 때마다 Vault가 새 계정 발급 (TTL 1시간, 최대 24시간), 앱 종료 시 삭제 |
+| Vault의 DB 관리 계정 | – | 권한을 `movie_db` + 계정 생성으로 제한, 비밀번호는 `rotate-root`로 Vault만 알게 교체 |
+| 앱 인증 | – | AppRole. secret_id와 토큰을 Compose 네트워크 대역(`172.28.0.0/24`)에서만 쓸 수 있게 제한 |
+| 권한 | – | 정책 `movie-api`: 자기 API 키 읽기, 자기 DB 계정 발급·연장·반납만 허용 |
+
+초기 설정은 [`scripts/vault-setup.sh`](scripts/vault-setup.sh) 하나로 자동화했습니다. init·unseal → KV 등록 → DB 엔진·역할 → 정책 → AppRole 발급 순서이고, 여러 번 실행해도 결과가 같습니다.
+
+**검증 결과**
+
+- 앱 컨테이너 환경변수에 API 키·DB 비밀번호가 없음 (`docker inspect`)
+- 실행 중에는 MySQL에 `v-approle-movie-app-...` 계정이 생기고, 앱을 종료하면 삭제되며, 재시작하면 다른 이름으로 새로 생성됨
+- AppRole 토큰으로 `secret/movie` 쓰기, 다른 경로 읽기, DB 관리 설정 읽기를 시도하면 모두 거부됨
+- 같은 role_id·secret_id라도 Compose 네트워크 밖에서 로그인하면 거부됨 (`unauthorized by CIDR restrictions`)
+
+**한계와 다음 단계**
+
+- 아직 `.env`에 secret_id가 있습니다. 처음 비밀값을 어떻게 전달하느냐 하는 문제(secret zero)가 남아 있으며, 네트워크 대역 제한으로 피해 범위만 줄였습니다.
+- Vault가 재시작되면 잠긴(sealed) 상태가 되어 `sh scripts/vault-setup.sh unseal`이 필요합니다. 운영 환경이라면 KMS 같은 auto-unseal을 씁니다.
+- DB 계정의 최대 TTL(24시간)이 지나면 계정이 삭제됩니다. 24시간 넘게 켜 두는 서비스라면, 만료 전에 새 계정을 받아 커넥션 풀에 바꿔 끼우는 처리가 필요합니다.
+- 같은 네트워크 안의 통신이라 TLS를 생략했습니다.
+- 현재 로컬 Docker Compose 환경에서 구축·검증했고, EC2 배포 파이프라인은 아직 기존 방식(GitHub Secrets → `.env`)입니다.
+
 ## CI/CD
 
 ```
@@ -82,5 +119,9 @@ GEMINI_API_KEY=your_gemini_api_key
 ```
 
 ```bash
-docker compose up --build
+docker compose up -d db vault     # MySQL과 Vault 실행
+sh scripts/vault-setup.sh         # Vault 초기 설정 (.env의 키를 Vault로 옮기고 AppRole 발급)
+docker compose up -d --build app  # 앱 실행 (Vault에서 키와 DB 계정을 받아 시작)
 ```
+
+IDE에서 바로 실행하거나 테스트할 때는 Vault 없이 `.env` 값을 사용합니다. (`VAULT_ENABLED` 기본값 false)
